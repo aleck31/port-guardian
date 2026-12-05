@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Manage prefix lists in an AWS China account as well, configured under `accounts.china`. Port Guardian reaches it with 1-hour credentials from IAM outbound identity federation, so no access key is stored. China lists are written by a separate function after each change; about 3 in 10 egress IPs outside China can't reach China endpoints, so an attempt that can't connect hands over to a new execution environment with a different IP, up to 10 times.
+
+### Changed
+
+- The Lambda functions run on arm64 (Chalice 1.34 honours `lambda_architecture`; earlier versions silently ignored it).
+
 ## v0.6.0 — 2026-11-22
 
 ### Added

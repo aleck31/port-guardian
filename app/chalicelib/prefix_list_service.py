@@ -13,10 +13,13 @@ from datetime import date, datetime, timedelta, timezone
 
 import boto3
 import requests
+from botocore import UNSIGNED
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
 _BOTO_CFG = Config(connect_timeout=5, read_timeout=8, retries={"max_attempts": 1})
+# China endpoints answer TCP in ~90 ms when reachable at all; fail fast when not.
+_CHINA_CFG = _BOTO_CFG.merge(Config(connect_timeout=2))
 
 MANAGED_BY_TAG = 'port-guardian'
 PREFIX_LIST_NAME = 'port-guardian-whitelist'
@@ -55,29 +58,61 @@ def get_ec2_client(account_id, region):
     """Return an EC2 client for the given account/region.
 
     Primary account: direct client.
+    China account: web identity federation (see _china_credentials).
     Secondary account: STS AssumeRole with credential caching.
     """
     primary_account = os.environ.get('PRIMARY_ACCOUNT_ID', '')
     if account_id == primary_account:
         return boto3.client('ec2', region_name=region, config=_BOTO_CFG)
 
-    role_arn = os.environ.get('TARGET_ROLE_ARN', '')
-    creds = _get_cached_credentials(role_arn)
-    if not creds:
-        sts = boto3.client('sts', config=_BOTO_CFG)
-        resp = sts.assume_role(
-            RoleArn=role_arn, RoleSessionName='port-guardian-lambda'
-        )
-        creds = resp['Credentials']
-        expiry = creds['Expiration'].timestamp()
-        _sts_cache[role_arn] = (creds, expiry)
+    china = account_id == os.environ.get('CHINA_ACCOUNT_ID')
+    creds = _china_credentials(region) if china else _secondary_credentials()
 
     return boto3.client(
-        'ec2', region_name=region, config=_BOTO_CFG,
+        'ec2', region_name=region, config=_CHINA_CFG if china else _BOTO_CFG,
         aws_access_key_id=creds['AccessKeyId'],
         aws_secret_access_key=creds['SecretAccessKey'],
         aws_session_token=creds['SessionToken'],
     )
+
+
+def _secondary_credentials():
+    role_arn = os.environ.get('TARGET_ROLE_ARN', '')
+    creds = _get_cached_credentials(role_arn)
+    if not creds:
+        sts = boto3.client('sts', config=_BOTO_CFG)
+        creds = sts.assume_role(RoleArn=role_arn, RoleSessionName='port-guardian-lambda')['Credentials']
+        _sts_cache[role_arn] = (creds, creds['Expiration'].timestamp())
+    return creds
+
+
+CHINA_AUDIENCE = 'sts.amazonaws.com.cn'
+
+
+def _china_credentials(region):
+    """1-hour credentials for the China account's role, without any stored key.
+
+    Roles can't be assumed across partitions, so the Lambda role gets a 5-minute
+    JWT from its own account's STS (outbound identity federation) and China STS
+    exchanges it for the role in CHINA_ROLE_ARN, whose trust policy accepts only
+    this account's issuer and the Port Guardian Lambda roles as `sub`. The China
+    call is unsigned: there are no aws-cn credentials, the JWT is the proof.
+    Credentials from either China region's STS work in both, so one cache entry.
+    """
+    role_arn = os.environ['CHINA_ROLE_ARN']
+    creds = _get_cached_credentials(role_arn)
+    if creds:
+        return creds
+    # GetWebIdentityToken is regional only; the global STS endpoint doesn't serve it.
+    token = boto3.client('sts', region_name=os.environ['AWS_REGION'], config=_BOTO_CFG).get_web_identity_token(
+        Audience=[CHINA_AUDIENCE], SigningAlgorithm='RS256', DurationSeconds=300,
+    )['WebIdentityToken']
+    cn_sts = boto3.client('sts', region_name=region, config=_CHINA_CFG.merge(Config(signature_version=UNSIGNED)))
+    creds = cn_sts.assume_role_with_web_identity(
+        RoleArn=role_arn, RoleSessionName='port-guardian', WebIdentityToken=token, DurationSeconds=3600,
+    )['Credentials']
+    _sts_cache[role_arn] = (creds, creds['Expiration'].timestamp())
+    return creds
 
 
 # ---------------------------------------------------------------------------

@@ -187,3 +187,40 @@ class TestWriteThrough:
         statuses = {r['status'] for r in app_module._sync_replicas(
             lists[app_module._primary_target()].as_entries(), dry_run=True)}
         assert 'out of sync' not in statuses
+
+
+@pytest.fixture
+def with_china(deployed, monkeypatch):
+    """deployed plus a China list at 999/cn-north-1; queued syncs are recorded, not sent."""
+    app_module, lists = deployed
+    monkeypatch.setenv('CHINA_ACCOUNT_ID', '999')
+    monkeypatch.setenv('CHINA_REGIONS', 'cn-north-1')
+    lists[('999', 'cn-north-1')] = FakePrefixList()
+    queued = []
+    monkeypatch.setattr(app_module, '_queue_china_sync', lambda attempt=1: queued.append(attempt))
+    monkeypatch.setattr(app_module.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(app_module, '_egress_ip', lambda: '192.0.2.1')
+    return app_module, lists, queued
+
+
+class TestChinaSync:
+    def test_write_queues_china_instead_of_writing_it_inline(self, with_china):
+        app_module, lists, queued = with_china
+        results = app_module._sync_replicas([E('1.0.0.0/24', 'a')])
+        assert next(r for r in results if r['account'] == '999')['status'] == 'queued'
+        assert queued == [1] and lists[('999', 'cn-north-1')].modifies == 0
+
+    def test_china_sync_copies_the_primary(self, with_china):
+        app_module, lists, queued = with_china
+        lists[app_module._primary_target()].entries = {'1.0.0.0/24': 'a'}
+        assert app_module.china_sync({}, None)['status'] == 'synced'
+        assert lists[('999', 'cn-north-1')].as_entries() == [E('1.0.0.0/24', 'a')] and queued == []
+
+    def test_unreachable_run_hands_over_to_a_new_attempt_until_the_cap(self, with_china, monkeypatch):
+        app_module, lists, queued = with_china
+        def unreachable(attempt):
+            raise app_module.BotoConnectionError(error='connect timeout')
+        monkeypatch.setattr(app_module, '_sync_china', unreachable)
+        assert app_module.china_sync({'attempt': 3}, None)['status'] == 'retrying' and queued == [4]
+        last = app_module.CHINA_SYNC_ATTEMPTS
+        assert app_module.china_sync({'attempt': last}, None)['status'].startswith('error') and queued == [4]

@@ -15,6 +15,18 @@ accounts:
       - ap-northeast-1
       - us-west-2
 
+  # Optional: an account in the China partition (aws-cn). Roles can't be assumed
+  # across partitions, so the Lambda reaches it by IAM outbound identity federation:
+  # enable it once in the primary account (`aws iam enable-outbound-web-identity-federation`);
+  # setup.py then creates the OIDC provider and role below in this account. No access keys.
+  # china:
+  #   id: "333333333333"
+  #   partition: aws-cn
+  #   profile: china            # local AWS profile setup.py uses for this account
+  #   role_name: port-guardian-whitelist
+  #   regions:
+  #     - cn-north-1
+
 cognito:
   region: ap-southeast-1
   user_pool_id: ap-southeast-1_XXXXXXXXX

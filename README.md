@@ -9,7 +9,7 @@ Port Guardian provides a web UI where authenticated users can view their current
 - **Web UI** — Login, view IP & whitelist status, one-click update, entries management; installable as a PWA (desktop and mobile home screen)
 - **IP info** — Shows ISP, CIDR block, range and country via RDAP, plus how many addresses the block grants
 - **Whitelist entries** — View, add, edit, pin and delete prefix list entries directly from the UI; blocks of a /16 or wider are highlighted
-- **Multi-account** — Primary account (direct) + secondary account (STS AssumeRole)
+- **Multi-account** — Primary account (direct) + secondary account (STS AssumeRole) + an optional AWS China account, reached without access keys through IAM outbound identity federation
 - **Multi-region** — One primary list (primary account, Lambda's region) is the source of truth; each write lands there first and every other list is then made identical to it, so a failed write can't leave the lists diverged
 - **Drift detection** — The UI flags lists that differ from the primary and entries missing from some lists, and previews a sync before applying it
 - **RDAP prefix lookup** — Whitelists the ISP allocation block that contains the IP, clamped to `max_prefix_len` (default /16), instead of a /32, reducing churn. Clients inside AWS's published ranges get a /32: their address is static, and the space around it belongs to other tenants
@@ -32,11 +32,11 @@ EventBridge (daily) → sweep Lambda ───────┘                ↓
 
 | Component | Technology |
 |-----------|-----------|
-| Backend | AWS Lambda (Python 3.13, ARM64, 256MB) via Chalice |
+| Backend | AWS Lambda (Python 3.13, arm64, 256MB) via Chalice ≥ 1.34 |
 | API | API Gateway with Cognito authorizer |
 | Auth | Cognito User Pool (USER_PASSWORD_AUTH, optional TOTP MFA) |
 | Network | AWS Managed Prefix Lists → Security Groups |
-| Cross-account | STS AssumeRole with credential caching |
+| Cross-account | STS AssumeRole with credential caching; China partition via `GetWebIdentityToken` → China STS `AssumeRoleWithWebIdentity` |
 | Expiry | EventBridge schedule (00:05 UTC+8) → `sweep_expired` Lambda |
 
 ## Project Structure

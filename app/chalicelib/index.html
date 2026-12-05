@@ -458,6 +458,8 @@ async function fetchStatus() {
     document.getElementById('region-table').innerHTML = regions.map(reg =>
       '<tr><td>' + reg + '</td>' + accounts.map(acct => {
         const v = lookup[reg + '|' + acct];
+        // Accounts don't share regions (global vs China), so a missing pair isn't a failure.
+        if (v === undefined) return '<td class="status-cell" style="color:#ccc">—</td>';
         return v ? '<td class="status-cell st-ok">✓</td>' : '<td class="status-cell st-no">✗</td>';
       }).join('') + '</tr>'
     ).join('');

@@ -1,10 +1,15 @@
+import json
 import logging
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
+import boto3
+import requests
+from botocore.exceptions import ClientError, ConnectionError as BotoConnectionError
 from chalice import Chalice, CognitoUserPoolAuthorizer, Cron, ForbiddenError, BadRequestError, Response
 
 from chalicelib.prefix_list_service import (
@@ -81,7 +86,11 @@ def _get_source_ip():
 
 
 def _get_targets():
-    """Return list of (account_id, region) tuples from env vars."""
+    """Return list of (account_id, region) tuples from env vars.
+
+    Primary and secondary share TARGET_REGIONS; the China account (optional) has
+    its own CHINA_REGIONS, since global and China regions don't overlap.
+    """
     primary = os.environ.get('PRIMARY_ACCOUNT_ID', '')
     secondary = os.environ.get('SECONDARY_ACCOUNT_ID', '')
     regions = os.environ.get('TARGET_REGIONS', '').split(',')
@@ -91,6 +100,10 @@ def _get_targets():
         if r:
             targets.append((primary, r))
             targets.append((secondary, r))
+    china = os.environ.get('CHINA_ACCOUNT_ID', '')
+    for r in os.environ.get('CHINA_REGIONS', '').split(','):
+        if china and r.strip():
+            targets.append((china, r.strip()))
     return targets
 
 
@@ -118,13 +131,19 @@ def _open_list(account_id, region):
     return ec2, pl_id
 
 
+def _is_china(target):
+    return target[0] == os.environ.get('CHINA_ACCOUNT_ID')
+
+
 def _sync_replicas(desired, dry_run=False, ip=None):
     """Make every non-primary list match desired; one result dict per replica.
 
+    China lists are only read here (dry run); writes to them are queued to china_sync.
     With ip, flags replicas where the sync would remove the caller's own access.
     """
     primary = _primary_target()
-    replicas = [t for t in _get_targets() if t != primary]
+    replicas = [t for t in _get_targets() if t != primary and (dry_run or not _is_china(t))]
+    china = [] if dry_run else [t for t in _get_targets() if _is_china(t)]
 
     def _one(target):
         account_id, region = target
@@ -149,11 +168,20 @@ def _sync_replicas(desired, dry_run=False, ip=None):
             result['loses_current_ip'] = True
         return result
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, len(replicas))) as pool:
         try:
-            return list(pool.map(_one, replicas, timeout=15))
+            results = list(pool.map(_one, replicas, timeout=15))
         except TimeoutError:
-            return [{'account': a, 'region': r, 'status': 'error: timeout'} for a, r in replicas]
+            results = [{'account': a, 'region': r, 'status': 'error: timeout'} for a, r in replicas]
+    if china:
+        try:
+            _queue_china_sync()
+            status = 'queued'
+        except Exception as e:
+            app.log.error(f'Queueing China sync failed: {e}')
+            status = f'error: {e}'
+        results += [{'account': a, 'region': r, 'status': status} for a, r in china]
+    return results
 
 
 def _write_through(mutate):
@@ -268,7 +296,7 @@ def status():
             return {'account': account_id, 'region': region, 'in_prefix_list': False, 'error': str(e)}
         return {'account': account_id, 'region': region, 'in_prefix_list': covers(entries, ip), 'entries': entries}
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         try:
             regions = list(pool.map(_check, targets, timeout=15))
         except TimeoutError:
@@ -365,7 +393,7 @@ def _fanout_sg(fn):
             app.log.error(f'SG op failed for {account_id}/{region}: {e}')
             return {'account': account_id, 'region': region, 'error': str(e), 'sgs': []}
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=len(_get_targets())) as pool:
         try:
             return list(pool.map(_one, _get_targets(), timeout=25))
         except TimeoutError:
@@ -445,6 +473,64 @@ def patch_entry():
         raise BadRequestError('nothing to change: send pinned, label or expires')
     return {'cidr': cidr, 'results': _write_through(
         lambda ec2, pl_id: update_entry(ec2, pl_id, cidr, **changes))}
+
+
+# ---------------------------------------------------------------------------
+# China sync — lists across the border, written by their own function
+# ---------------------------------------------------------------------------
+# About 3 in 10 Lambda egress IPs outside China can't connect to China endpoints,
+# and an execution environment keeps its IP for life, so retrying in place can't
+# help. A run that can't connect re-invokes itself and stays busy meanwhile, which
+# makes Lambda start the next attempt in another environment, usually another IP.
+
+CHINA_SYNC_ATTEMPTS = 10
+# A failed environment stays busy for the rest of the chain (an attempt takes ~4 s),
+# so no later attempt can reuse it; must fit in the 60 s function timeout.
+CHINA_SYNC_HOLD_SECONDS = 40
+# Another sync changed the list between our read and write; re-reading resolves it.
+CHINA_SYNC_CONFLICTS = ('PrefixListVersionMismatch', 'IncorrectState')
+
+
+def _egress_ip():
+    """This environment's public IP, so the logs show each retry landed on a new one."""
+    try:
+        return requests.get('https://checkip.amazonaws.com', timeout=2).text.strip()
+    except requests.RequestException:
+        return 'unknown'
+
+
+def _queue_china_sync(attempt=1):
+    boto3.client('lambda').invoke(
+        FunctionName=os.environ['CHINA_SYNC_FUNCTION'], InvocationType='Event',
+        Payload=json.dumps({'attempt': attempt}),
+    )
+
+
+def _sync_china(attempt):
+    """Make every China list match the primary's current contents."""
+    desired = get_all_entries(*_open_list(*_primary_target()))
+    for account_id, region in [t for t in _get_targets() if _is_china(t)]:
+        diff, _ = sync_entries(*_open_list(account_id, region), desired)
+        app.log.info(f'china sync {account_id}/{region} (attempt {attempt}): ' + (
+            'in sync' if not any(diff.values()) else ', '.join(f'{k} {len(v)}' for k, v in diff.items() if v)))
+
+
+@app.lambda_function(name='china_sync')
+def china_sync(event, context):
+    attempt = event.get('attempt', 1)
+    try:
+        _sync_china(attempt)
+        return {'status': 'synced', 'attempt': attempt}
+    except (BotoConnectionError, ClientError) as e:
+        if isinstance(e, ClientError) and e.response['Error']['Code'] not in CHINA_SYNC_CONFLICTS:
+            raise
+        if attempt >= CHINA_SYNC_ATTEMPTS:
+            app.log.error(f'china sync gave up after {attempt} attempts: {e}')
+            return {'status': 'error: gave up', 'attempt': attempt}
+        app.log.warning(f'china sync attempt {attempt} from {_egress_ip()} failed, retrying in a new environment: {e}')
+        _queue_china_sync(attempt + 1)
+        time.sleep(CHINA_SYNC_HOLD_SECONDS)
+        return {'status': 'retrying', 'attempt': attempt}
 
 
 # ---------------------------------------------------------------------------

@@ -62,13 +62,16 @@ def ec2_client_secondary(region, role_arn):
 
 
 def get_all_ec2_clients(cfg):
-    """Yield (account_id, region, ec2_client) for all 6 targets."""
+    """Yield (account_id, region, ec2_client) for every target account and region."""
     primary = cfg['accounts']['primary']
     secondary = cfg['accounts']['secondary']
     for r in primary['regions']:
         yield primary['id'], r, ec2_client_primary(r)
     for r in secondary['regions']:
         yield secondary['id'], r, ec2_client_secondary(r, secondary['role_arn'])
+    china = cfg['accounts'].get('china')
+    for r in (china or {}).get('regions', []):
+        yield china['id'], r, boto3.Session(profile_name=china['profile']).client('ec2', region_name=r)
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +192,7 @@ def sync_chalice_config(cfg):
         shutil.copy(str(config_path) + '.example', config_path)
     chalice_cfg = json.loads(config_path.read_text())
     # Rebuild env wholesale so removed keys don't linger from prior deploys.
-    chalice_cfg['stages']['prod']['environment_variables'] = {
+    env = chalice_cfg['stages']['prod']['environment_variables'] = {
         'PRIMARY_ACCOUNT_ID': cfg['accounts']['primary']['id'],
         'SECONDARY_ACCOUNT_ID': cfg['accounts']['secondary']['id'],
         'TARGET_ROLE_ARN': cfg['accounts']['secondary']['role_arn'],
@@ -202,6 +205,14 @@ def sync_chalice_config(cfg):
         'MAX_PREFIX_LEN': str(cfg.get('max_prefix_len', 16)),
         'APP_VERSION': _project_version(),
     }
+    china = cfg['accounts'].get('china')
+    if china:
+        env.update({
+            'CHINA_ACCOUNT_ID': china['id'],
+            'CHINA_ROLE_ARN': f"arn:{china['partition']}:iam::{china['id']}:role/{china['role_name']}",
+            'CHINA_REGIONS': ','.join(china['regions']),
+            'CHINA_SYNC_FUNCTION': 'port-guardian-prod-china_sync',
+        })
     config_path.write_text(json.dumps(chalice_cfg, indent=2) + '\n')
 
 
@@ -216,6 +227,55 @@ def _project_version():
 # ---------------------------------------------------------------------------
 # Infrastructure helpers
 # ---------------------------------------------------------------------------
+
+def whitelist_policy(partition, account_id):
+    """Permissions a target-account role needs to maintain its prefix lists and SG rules."""
+    arn = f'arn:{partition}:ec2:*:{account_id}'
+    return {
+        'Version': '2012-10-17',
+        'Statement': [
+            {
+                'Sid': 'PrefixListReadWrite',
+                'Effect': 'Allow',
+                'Action': [
+                    'ec2:GetManagedPrefixListEntries',
+                    'ec2:ModifyManagedPrefixList',
+                    'ec2:DescribeManagedPrefixLists',
+                ],
+                'Resource': f'{arn}:prefix-list/pl-*',
+                'Condition': {
+                    'StringEquals': {f'ec2:ResourceTag/{MANAGED_BY_KEY}': MANAGED_BY_VALUE}
+                },
+            },
+            {
+                'Sid': 'PrefixListDescribe',
+                'Effect': 'Allow',
+                'Action': [
+                    'ec2:DescribeManagedPrefixLists',
+                    'ec2:DescribeSecurityGroups',
+                ],
+                'Resource': '*',
+            },
+            {
+                'Sid': 'SgAuthorizeTaggedOnly',
+                'Effect': 'Allow',
+                'Action': 'ec2:AuthorizeSecurityGroupIngress',
+                'Resource': f'{arn}:security-group/*',
+                'Condition': {
+                    'Null': {'aws:ResourceTag/port-guardian': 'false'}
+                },
+            },
+            {
+                # Revoke needs no tag condition: the exit path removes rules from SGs
+                # whose tag is already gone. Code only revokes rules referencing our PL.
+                'Sid': 'SgRevokeAnySg',
+                'Effect': 'Allow',
+                'Action': 'ec2:RevokeSecurityGroupIngress',
+                'Resource': f'{arn}:security-group/*',
+            },
+        ],
+    }
+
 
 def _trust_policy(lambda_role_arns):
     return {
@@ -267,50 +327,7 @@ def ensure_target_role(cfg, lambda_role_arns):
         role_exists = False
 
     trust_policy = _trust_policy(lambda_role_arns)
-    permissions_policy = {
-        'Version': '2012-10-17',
-        'Statement': [
-            {
-                'Sid': 'PrefixListReadWrite',
-                'Effect': 'Allow',
-                'Action': [
-                    'ec2:GetManagedPrefixListEntries',
-                    'ec2:ModifyManagedPrefixList',
-                    'ec2:DescribeManagedPrefixLists',
-                ],
-                'Resource': f"arn:aws:ec2:*:{secondary['id']}:prefix-list/pl-*",
-                'Condition': {
-                    'StringEquals': {f'ec2:ResourceTag/{MANAGED_BY_KEY}': MANAGED_BY_VALUE}
-                },
-            },
-            {
-                'Sid': 'PrefixListDescribe',
-                'Effect': 'Allow',
-                'Action': [
-                    'ec2:DescribeManagedPrefixLists',
-                    'ec2:DescribeSecurityGroups',
-                ],
-                'Resource': '*',
-            },
-            {
-                'Sid': 'SgAuthorizeTaggedOnly',
-                'Effect': 'Allow',
-                'Action': 'ec2:AuthorizeSecurityGroupIngress',
-                'Resource': f"arn:aws:ec2:*:{secondary['id']}:security-group/*",
-                'Condition': {
-                    'Null': {'aws:ResourceTag/port-guardian': 'false'}
-                },
-            },
-            {
-                # Revoke needs no tag condition: the exit path removes rules from SGs
-                # whose tag is already gone. Code only revokes rules referencing our PL.
-                'Sid': 'SgRevokeAnySg',
-                'Effect': 'Allow',
-                'Action': 'ec2:RevokeSecurityGroupIngress',
-                'Resource': f"arn:aws:ec2:*:{secondary['id']}:security-group/*",
-            },
-        ],
-    }
+    permissions_policy = whitelist_policy('aws', secondary['id'])
 
     if not role_exists:
         iam.create_role(
@@ -339,7 +356,76 @@ def ensure_target_role(cfg, lambda_role_arns):
     return changed or not role_exists
 
 
-def ensure_prefix_list(ec2, account_id, region, cfg):
+CHINA_AUDIENCE = 'sts.amazonaws.com.cn'
+# SHA-1 of Amazon Root CA 1, the top of the issuer host's TLS chain (*.tokens.sts.global.api.aws).
+ISSUER_CA_THUMBPRINT = '06b25927c42a721631c1efd9431e648fa62e1e39'
+
+
+def china_trust_policy(provider_arn, issuer_host, lambda_role_arns):
+    """Accept only JWTs from the primary account's issuer, for China STS, about our Lambda roles."""
+    return {
+        'Version': '2012-10-17',
+        'Statement': [{
+            'Effect': 'Allow',
+            'Principal': {'Federated': provider_arn},
+            'Action': 'sts:AssumeRoleWithWebIdentity',
+            'Condition': {'StringEquals': {
+                f'{issuer_host}:aud': CHINA_AUDIENCE,
+                f'{issuer_host}:sub': sorted(lambda_role_arns),
+            }},
+        }],
+    }
+
+
+def ensure_china_role(cfg, lambda_role_arns):
+    """Create or refresh the China account's role that the Lambda reaches by web identity federation.
+
+    Roles can't be assumed across partitions, so instead of a stored access key the
+    Lambda exchanges a JWT from the primary account's STS (outbound identity
+    federation, enabled once per account) for this role's temporary credentials.
+    Runs on every deploy; writes only what differs.
+    """
+    china = cfg['accounts'].get('china')
+    if not china:
+        return
+    issuer = primary_session().client('iam').get_outbound_web_identity_federation_info()['IssuerIdentifier']
+    issuer_host = issuer.removeprefix('https://')
+    iam = boto3.Session(profile_name=china['profile']).client('iam')
+    provider_arn = f"arn:{china['partition']}:iam::{china['id']}:oidc-provider/{issuer_host}"
+    try:
+        iam.get_open_id_connect_provider(OpenIDConnectProviderArn=provider_arn)
+    except iam.exceptions.NoSuchEntityException:
+        iam.create_open_id_connect_provider(
+            Url=issuer, ClientIDList=[CHINA_AUDIENCE], ThumbprintList=[ISSUER_CA_THUMBPRINT],
+            Tags=[{'Key': 'purpose', 'Value': 'port-guardian-outbound-federation'}],
+        )
+        print(f'  OIDC provider for {issuer_host} created in {china["id"]}')
+
+    name = china['role_name']
+    trust = china_trust_policy(provider_arn, issuer_host, lambda_role_arns)
+    policy = whitelist_policy(china['partition'], china['id'])
+    try:
+        role = iam.get_role(RoleName=name)['Role']
+    except iam.exceptions.NoSuchEntityException:
+        iam.create_role(RoleName=name, AssumeRolePolicyDocument=json.dumps(trust), MaxSessionDuration=3600,
+                        Description='Port Guardian prefix list access via web identity federation')
+        print(f'  China role {name} created')
+    else:
+        if role['AssumeRolePolicyDocument'] != trust:
+            iam.update_assume_role_policy(RoleName=name, PolicyDocument=json.dumps(trust))
+            print(f'  China role {name} trust updated')
+    try:
+        current = iam.get_role_policy(RoleName=name, PolicyName=POLICY_NAME)['PolicyDocument']
+    except iam.exceptions.NoSuchEntityException:
+        current = None
+    if current != policy:
+        iam.put_role_policy(RoleName=name, PolicyName=POLICY_NAME, PolicyDocument=json.dumps(policy))
+        print(f'  China role {name} policy {"updated" if current else "set"}')
+    else:
+        print(f'  China role {name} up to date')
+
+
+def ensure_prefix_list(ec2, account_id, region, cfg, max_entries=None):
     pl_id = find_prefix_list(ec2)
     if pl_id:
         print(f'  {account_id}/{region}: {pl_id} — exists')
@@ -347,7 +433,7 @@ def ensure_prefix_list(ec2, account_id, region, cfg):
 
     resp = ec2.create_managed_prefix_list(
         PrefixListName=PREFIX_LIST_NAME,
-        MaxEntries=cfg.get('max_entries', 20),
+        MaxEntries=max_entries or cfg.get('max_entries', 20),
         AddressFamily='IPv4',
         TagSpecifications=[{
             'ResourceType': 'prefix-list',
@@ -431,6 +517,7 @@ def main():
         ensure_log_retention(cfg, function_names)
         if 'iam' not in steps:
             ensure_target_trust(role_arns)
+        ensure_china_role(cfg, role_arns)
         print()
 
     iam_changed = False
@@ -451,8 +538,15 @@ def main():
     if 'prefix_lists' in steps:
         step += 1
         print(f'[{step}/{total}] Creating Prefix Lists...')
+        # Replicas are synced to the primary's full contents, so a new list must hold
+        # as many entries as the primary can; max_entries is only the eviction threshold.
+        primary_region = cfg.get('lambda', {}).get('deploy_region', 'ap-southeast-1')
+        primary_ec2 = ec2_client_primary(primary_region)
+        primary_pl = find_prefix_list(primary_ec2)
+        capacity = (primary_ec2.describe_managed_prefix_lists(PrefixListIds=[primary_pl])['PrefixLists'][0]['MaxEntries']
+                    if primary_pl else None)
         for account_id, region, ec2 in get_all_ec2_clients(cfg):
-            ensure_prefix_list(ec2, account_id, region, cfg)
+            ensure_prefix_list(ec2, account_id, region, cfg, max_entries=capacity)
         print()
 
     if 'sync_sg' in steps:
