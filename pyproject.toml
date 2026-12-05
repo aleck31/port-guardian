@@ -5,7 +5,7 @@ description = "Serverless IP whitelist manager for EC2 management ports across m
 requires-python = ">=3.13"
 dependencies = [
     "boto3>=1.42.62",
-    "chalice>=1.32.0",
+    "chalice>=1.34.0",
     "pyyaml>=6.0.3",
     "requests>=2.31.0",
 ]
