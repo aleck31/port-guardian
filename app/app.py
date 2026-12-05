@@ -337,6 +337,9 @@ def status():
         'drift': drift,
         'can_write': _can_write(),
         'lifetimes': list(LIFETIME_DAYS),
+        # Entries in the primary list vs the FIFO threshold; the next add past it evicts the oldest unpinned entry.
+        'capacity': {'used': None if primary_entries is None else len(primary_entries),
+                     'max': int(os.environ.get('MAX_ENTRIES', '20'))},
     }
 
 

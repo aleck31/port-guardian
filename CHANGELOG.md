@@ -8,6 +8,7 @@
 
 ### Changed
 
+- The Whitelist Entries heading shows entries used against the limit, e.g. (25/**27**).
 - The Lambda functions run on arm64 (Chalice 1.34 honours `lambda_architecture`; earlier versions silently ignored it).
 
 ## v0.6.0 — 2026-11-22
