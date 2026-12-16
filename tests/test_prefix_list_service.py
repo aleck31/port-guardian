@@ -242,3 +242,19 @@ class TestParseEntryTimestamp:
         ]
         evictable = [d for d in entries if not is_pinned(d)]
         assert min(evictable, key=_parse_entry_timestamp) == 'port-guardian 2026-03-24'
+
+
+def test_ec2_client_is_reused_until_credentials_change(monkeypatch):
+    from chalicelib import prefix_list_service as pls
+    monkeypatch.setenv('PRIMARY_ACCOUNT_ID', '111')
+    monkeypatch.setattr(pls, '_ec2_clients', {})
+    built = []
+    monkeypatch.setattr(pls.boto3, 'client', lambda *a, **k: built.append(k.get('aws_access_key_id')) or object())
+    creds = {'AccessKeyId': 'A1', 'SecretAccessKey': 's', 'SessionToken': 't'}
+    monkeypatch.setattr(pls, '_secondary_credentials', lambda: creds)
+    first = pls.get_ec2_client('222', 'us-west-2')
+    assert pls.get_ec2_client('222', 'us-west-2') is first
+    creds = {'AccessKeyId': 'A2', 'SecretAccessKey': 's', 'SessionToken': 't'}
+    assert pls.get_ec2_client('222', 'us-west-2') is not first
+    assert pls.get_ec2_client('111', 'us-west-2') is pls.get_ec2_client('111', 'us-west-2')
+    assert built == ['A1', 'A2', None]

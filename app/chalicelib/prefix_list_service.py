@@ -8,6 +8,7 @@ and the diff and sync used to make replica lists match the primary.
 import ipaddress
 import os
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 
@@ -18,8 +19,9 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 _BOTO_CFG = Config(connect_timeout=5, read_timeout=8, retries={"max_attempts": 1})
-# China endpoints answer TCP in ~90 ms when reachable at all; fail fast when not.
-_CHINA_CFG = _BOTO_CFG.merge(Config(connect_timeout=2))
+# China endpoints answer TCP in ~90 ms when reachable at all; fail fast when not. One
+# attempt only: an unreachable egress IP stays unreachable for the environment's life.
+_CHINA_CFG = _BOTO_CFG.merge(Config(connect_timeout=2, retries={'total_max_attempts': 1}))
 
 MANAGED_BY_TAG = 'port-guardian'
 PREFIX_LIST_NAME = 'port-guardian-whitelist'
@@ -36,6 +38,12 @@ CLOUD_RANGES_TTL_SECONDS = 6 * 3600
 
 # Cache: {role_arn: (credentials_dict, expiry_timestamp)}
 _sts_cache: dict = {}
+
+# Cache: {(account_id, region): (access_key_id or None, ec2 client)}. Building an EC2 client
+# loads its large service model and opens a new TLS connection; on a 256 MB function seven
+# built in parallel took up to 7 s, so each is built once per credential set and reused.
+_ec2_clients: dict = {}
+_ec2_clients_lock = threading.Lock()
 
 # Cache: {'networks': [ip_network, ...], 'expires': timestamp}
 _cloud_ranges_cache: dict = {}
@@ -61,19 +69,27 @@ def get_ec2_client(account_id, region):
     China account: web identity federation (see _china_credentials).
     Secondary account: STS AssumeRole with credential caching.
     """
-    primary_account = os.environ.get('PRIMARY_ACCOUNT_ID', '')
-    if account_id == primary_account:
-        return boto3.client('ec2', region_name=region, config=_BOTO_CFG)
+    if account_id == os.environ.get('PRIMARY_ACCOUNT_ID', ''):
+        creds, config = None, _BOTO_CFG
+    elif account_id == os.environ.get('CHINA_ACCOUNT_ID'):
+        creds, config = _china_credentials(region), _CHINA_CFG
+    else:
+        creds, config = _secondary_credentials(), _BOTO_CFG
+    key_id = creds['AccessKeyId'] if creds else None
 
-    china = account_id == os.environ.get('CHINA_ACCOUNT_ID')
-    creds = _china_credentials(region) if china else _secondary_credentials()
-
-    return boto3.client(
-        'ec2', region_name=region, config=_CHINA_CFG if china else _BOTO_CFG,
-        aws_access_key_id=creds['AccessKeyId'],
-        aws_secret_access_key=creds['SecretAccessKey'],
-        aws_session_token=creds['SessionToken'],
-    )
+    cached = _ec2_clients.get((account_id, region))
+    if cached and cached[0] == key_id:
+        return cached[1]
+    keys = {} if not creds else {
+        'aws_access_key_id': creds['AccessKeyId'],
+        'aws_secret_access_key': creds['SecretAccessKey'],
+        'aws_session_token': creds['SessionToken'],
+    }
+    # boto3's default session is not thread-safe while it builds clients.
+    with _ec2_clients_lock:
+        client = boto3.client('ec2', region_name=region, config=config, **keys)
+    _ec2_clients[(account_id, region)] = (key_id, client)
+    return client
 
 
 def _secondary_credentials():

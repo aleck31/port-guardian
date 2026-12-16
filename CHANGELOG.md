@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Pages load faster: AWS clients are reused across requests, the API function has 1024 MB, and an unreachable China endpoint costs one 2 s attempt instead of two. A first load on a fresh instance went from about 10 s to 3 s, later loads to about 0.6 s.
 - The Whitelist Entries heading shows entries used against the limit, e.g. (25/**27**).
 - Your Current IP says which entry covers it ("Covered by 54.240.199.96/28") or what Add would write ("Will add …"), instead of an unlabeled CIDR; the covering entry is highlighted and tagged "your IP" in Whitelist Entries.
 - The Lambda functions run on arm64 (Chalice 1.34 honours `lambda_architecture`; earlier versions silently ignored it).

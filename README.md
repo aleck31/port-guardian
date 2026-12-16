@@ -32,7 +32,7 @@ EventBridge (daily) → sweep Lambda ───────┘                ↓
 
 | Component | Technology |
 |-----------|-----------|
-| Backend | AWS Lambda (Python 3.13, arm64, 256MB) via Chalice ≥ 1.34 |
+| Backend | AWS Lambda (Python 3.13, arm64; API 1024MB, scheduled functions 256MB) via Chalice ≥ 1.34 |
 | API | API Gateway with Cognito authorizer |
 | Auth | Cognito User Pool (USER_PASSWORD_AUTH, optional TOTP MFA) |
 | Network | AWS Managed Prefix Lists → Security Groups |

@@ -487,7 +487,7 @@ def patch_entry():
 # makes Lambda start the next attempt in another environment, usually another IP.
 
 CHINA_SYNC_ATTEMPTS = 10
-# A failed environment stays busy for the rest of the chain (an attempt takes ~4 s),
+# A failed environment stays busy for the rest of the chain (an attempt takes ~2 s),
 # so no later attempt can reuse it; must fit in the 60 s function timeout.
 CHINA_SYNC_HOLD_SECONDS = 40
 # Another sync changed the list between our read and write; re-reading resolves it.

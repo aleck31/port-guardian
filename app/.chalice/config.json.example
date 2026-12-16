@@ -7,7 +7,12 @@
       "autogen_policy": false,
       "lambda_memory_size": 256,
       "lambda_architecture": "arm64",
-      "environment_variables": {}
+      "environment_variables": {},
+      "lambda_functions": {
+        "api_handler": {
+          "lambda_memory_size": 1024
+        }
+      }
     }
   }
 }
