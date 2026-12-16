@@ -9,6 +9,7 @@
 ### Changed
 
 - The Whitelist Entries heading shows entries used against the limit, e.g. (25/**27**).
+- Your Current IP says which entry covers it ("Covered by 54.240.199.96/28") or what Add would write ("Will add …"), instead of an unlabeled CIDR; the covering entry is highlighted and tagged "your IP" in Whitelist Entries.
 - The Lambda functions run on arm64 (Chalice 1.34 honours `lambda_architecture`; earlier versions silently ignored it).
 
 ### Fixed

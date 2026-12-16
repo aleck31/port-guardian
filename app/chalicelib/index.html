@@ -33,6 +33,8 @@ td.status-cell{text-align:center;font-size:1.1rem;font-weight:700}
 .st-ok{color:#22c55e}
 .st-no{color:#ef4444}
 .st-unknown{color:#9ca3af;cursor:help}
+tr.covers-ip td{background:#eff6ff}
+.your-ip{display:inline-block;margin-left:.3rem;padding:0 .35rem;border-radius:4px;background:#0066cc;color:#fff;font-size:.7rem;font-weight:600;vertical-align:middle}
 .st-load{color:#999;font-weight:400}
 .btn{display:block;width:100%;padding:.875rem;border:none;border-radius:8px;font-size:1rem;font-weight:600;cursor:pointer;text-align:center;transition:opacity .2s}
 .btn:disabled{opacity:.5;cursor:not-allowed}
@@ -392,14 +394,44 @@ async function fetchIpInfo() {
     _ipInfo = d;
     const ip = document.getElementById('current-ip');
     if (d.country) ip.innerHTML = d.ip + ' <span style="font-size:.75rem;color:#999">(' + d.country + ')</span>';
-    const lines = [];
-    if (d.org) lines.push(d.org);
-    if (d.cidr || d.range) {
-      const cidrText = d.cidr ? 'CIDR: ' + d.cidr + (addrCountLabel(d.cidr) ? ' (' + addrCountLabel(d.cidr) + ')' : '') : '';
-      lines.push([cidrText, d.range ? 'Range: ' + d.range : ''].filter(Boolean).join(' &middot; '));
-    }
-    document.getElementById('ip-info').innerHTML = lines.join('<br>');
+    renderIpInfo();
   } catch {}
+}
+
+function ipv4ToInt(ip) {
+  const p = String(ip || '').split('.').map(Number);
+  if (p.length !== 4 || p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return ((p[0] << 24) >>> 0) + (p[1] << 16) + (p[2] << 8) + p[3];
+}
+
+function cidrContains(cidr, ip) {
+  const [base, lenText] = String(cidr).split('/');
+  const b = ipv4ToInt(base), a = ipv4ToInt(ip), len = parseInt(lenText, 10);
+  if (b === null || a === null || !(len >= 0 && len <= 32)) return false;
+  const mask = len === 0 ? 0 : (0xFFFFFFFF << (32 - len)) >>> 0;
+  return ((a & mask) >>> 0) === ((b & mask) >>> 0);
+}
+
+// The most specific entry that lets the current IP in, or null; entries load with /status.
+function coveringEntry() {
+  if (!_currentIp) return null;
+  return _entries.filter(e => cidrContains(e.cidr, _currentIp))
+    .sort((x, y) => parseInt(y.cidr.split('/')[1], 10) - parseInt(x.cidr.split('/')[1], 10))[0] || null;
+}
+
+// "Covered by" is the entry that already admits this IP; "Will add" is what Add would write.
+function renderIpInfo() {
+  const d = _ipInfo;
+  if (!d) return;
+  const withCount = c => c + (addrCountLabel(c) ? ' (' + addrCountLabel(c) + ')' : '');
+  const cover = coveringEntry();
+  const block = !_statusLoaded ? '' : cover ? 'Covered by <strong>' + withCount(cover.cidr) + '</strong>'
+    : d.cidr ? 'Will add ' + withCount(d.cidr) : '';
+  const lines = [];
+  if (d.org) lines.push(d.org);
+  const detail = [block, d.range ? 'Range: ' + d.range : ''].filter(Boolean).join(' &middot; ');
+  if (detail) lines.push(detail);
+  document.getElementById('ip-info').innerHTML = lines.join('<br>');
 }
 
 const CRED_KEY = 'pg_creds';
@@ -471,7 +503,10 @@ async function fetchStatus() {
     _listCount = data.list_count || 0;
     applyPermissions(data);
     _capacity = data.capacity || null;
+    _currentIp = data.current_ip || null;
+    _statusLoaded = true;
     renderEntries(data.entries || []);
+    renderIpInfo();
     renderDrift(data);
     const needsUpdate = _canWrite && data.regions.some(r => !r.error && !r.in_prefix_list);
     const btn = document.getElementById('update-btn');
@@ -561,7 +596,7 @@ const ICON_PIN_FILLED = '<svg width="15" height="15" viewBox="0 0 24 24" fill="c
 const ICON_TRASH = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>';
 const ICON_EDIT = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
 
-let _entries = [], _capacity = null, _timeSortDir = 0; // 0 = server order, -1 = newest first, 1 = oldest first
+let _entries = [], _capacity = null, _currentIp = null, _statusLoaded = false, _timeSortDir = 0; // 0 = server order, -1 = newest first, 1 = oldest first
 
 function sortEntriesByTime() {
   _timeSortDir = _timeSortDir === -1 ? 1 : -1;
@@ -595,13 +630,15 @@ function renderEntries(entries) {
   }
   const arrow = _timeSortDir === -1 ? ' ▼' : _timeSortDir === 1 ? ' ▲' : '';
   const off = _canWrite ? '' : ' disabled style="opacity:.35;cursor:not-allowed"';
+  const cover = coveringEntry();
   // Scroll the table, not the page: CIDR + timestamp + label can't fit a phone width.
   body.innerHTML = '<div style="overflow-x:auto"><table style="width:100%"><thead><tr><th>CIDR</th>' +
     '<th style="cursor:pointer;user-select:none" onclick="sortEntriesByTime()" title="Sort by time">Added At' + arrow + '</th>' +
     '<th title="Valid through this day (UTC+8); removed by the daily sweep after it">Expires</th>' +
     '<th>Description</th><th></th></tr></thead><tbody>' +
     rows.map(({ e, p }) =>
-      '<tr><td>' + esc(e.cidr) + addrCountBadge(e.cidr) + (p.pinned ? ' <span title="Pinned — never expires or auto-evicted">📌</span>' : '') +
+      '<tr' + (cover && e.cidr === cover.cidr ? ' class="covers-ip"' : '') + '><td>' + esc(e.cidr) + addrCountBadge(e.cidr) +
+          (cover && e.cidr === cover.cidr ? '<span class="your-ip" title="This entry lets your current IP in">your IP</span>' : '') + (p.pinned ? ' <span title="Pinned — never expires or auto-evicted">📌</span>' : '') +
           externalTag(p) + coverageBadge(e) + '</td>' +
         '<td style="color:#888;font-size:.8rem;white-space:nowrap">' + (p.when || '—') + '</td>' +
         '<td style="font-size:.8rem;white-space:nowrap">' + expiryCell(p) + '</td>' +
