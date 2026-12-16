@@ -11,6 +11,10 @@
 - The Whitelist Entries heading shows entries used against the limit, e.g. (25/**27**).
 - The Lambda functions run on arm64 (Chalice 1.34 honours `lambda_architecture`; earlier versions silently ignored it).
 
+### Fixed
+
+- Region Status shows ? (with the error on hover) for a list that couldn't be read, instead of ✗, and such a list no longer enables Add.
+
 ## v0.6.0 — 2026-11-22
 
 ### Added

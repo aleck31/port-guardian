@@ -32,6 +32,7 @@ th{color:#666;font-weight:600;text-align:left}
 td.status-cell{text-align:center;font-size:1.1rem;font-weight:700}
 .st-ok{color:#22c55e}
 .st-no{color:#ef4444}
+.st-unknown{color:#9ca3af;cursor:help}
 .st-load{color:#999;font-weight:400}
 .btn{display:block;width:100%;padding:.875rem;border:none;border-radius:8px;font-size:1rem;font-weight:600;cursor:pointer;text-align:center;transition:opacity .2s}
 .btn:disabled{opacity:.5;cursor:not-allowed}
@@ -443,6 +444,8 @@ async function loadCredentials() {
   }
 }
 
+const escAttr = s => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
 async function fetchStatus() {
   try {
     const data = await apiFetch('/status');
@@ -450,17 +453,19 @@ async function fetchStatus() {
     const accounts = [...new Set(data.regions.map(r => r.account))];
     const regions = [...new Set(data.regions.map(r => r.region))];
     const lookup = {};
-    data.regions.forEach(r => { lookup[r.region + '|' + r.account] = r.in_prefix_list; });
+    data.regions.forEach(r => { lookup[r.region + '|' + r.account] = r; });
     // Update table header
     document.getElementById('region-thead').innerHTML =
       '<tr><th>Region</th>' + accounts.map(a => '<th style="text-align:center">' + a + '</th>').join('') + '</tr>';
     // Update table body
     document.getElementById('region-table').innerHTML = regions.map(reg =>
       '<tr><td>' + reg + '</td>' + accounts.map(acct => {
-        const v = lookup[reg + '|' + acct];
+        const r = lookup[reg + '|' + acct];
         // Accounts don't share regions (global vs China), so a missing pair isn't a failure.
-        if (v === undefined) return '<td class="status-cell" style="color:#ccc">—</td>';
-        return v ? '<td class="status-cell st-ok">✓</td>' : '<td class="status-cell st-no">✗</td>';
+        if (r === undefined) return '<td class="status-cell" style="color:#ccc">—</td>';
+        // A list that couldn't be read says nothing about the IP; a ✗ here would invite a pointless Add.
+        if (r.error) return '<td class="status-cell st-unknown" title="' + escAttr('Could not read this list: ' + r.error) + '">?</td>';
+        return r.in_prefix_list ? '<td class="status-cell st-ok">✓</td>' : '<td class="status-cell st-no">✗</td>';
       }).join('') + '</tr>'
     ).join('');
     _listCount = data.list_count || 0;
@@ -468,7 +473,7 @@ async function fetchStatus() {
     _capacity = data.capacity || null;
     renderEntries(data.entries || []);
     renderDrift(data);
-    const needsUpdate = _canWrite && data.regions.some(r => !r.in_prefix_list);
+    const needsUpdate = _canWrite && data.regions.some(r => !r.error && !r.in_prefix_list);
     const btn = document.getElementById('update-btn');
     btn.disabled = !needsUpdate;
     btn.style.opacity = needsUpdate ? '1' : '.4';
