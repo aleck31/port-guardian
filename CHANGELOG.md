@@ -16,6 +16,7 @@
 ### Fixed
 
 - Region Status shows ? (with the error on hover) for a list that couldn't be read, instead of ✗, and such a list no longer enables Add.
+- A China list the current request can't reach is shown from the last China sync when that sync matched the primary's current version, instead of staying on ? (about 3 in 10 server instances can never reach China). Hover shows when it was synced.
 
 ## v0.6.0 — 2026-11-22
 

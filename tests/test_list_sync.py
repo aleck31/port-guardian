@@ -20,9 +20,14 @@ class FakePrefixList:
         self.version = 1
         self.modifies = 0
         self.fail = fail
+        self.tags = {}
 
     def describe_managed_prefix_lists(self, PrefixListIds):
-        return {'PrefixLists': [{'PrefixListId': PrefixListIds[0], 'Version': self.version, 'MaxEntries': 25}]}
+        return {'PrefixLists': [{'PrefixListId': PrefixListIds[0], 'Version': self.version, 'MaxEntries': 25,
+                                 'Tags': [{'Key': k, 'Value': v} for k, v in self.tags.items()]}]}
+
+    def create_tags(self, Resources, Tags):
+        self.tags.update({t['Key']: t['Value'] for t in Tags})
 
     def get_paginator(self, name):
         fake = self
@@ -195,6 +200,7 @@ def with_china(deployed, monkeypatch):
     app_module, lists = deployed
     monkeypatch.setenv('CHINA_ACCOUNT_ID', '999')
     monkeypatch.setenv('CHINA_REGIONS', 'cn-north-1')
+    monkeypatch.setenv('ADMIN_GROUP', 'admin')
     lists[('999', 'cn-north-1')] = FakePrefixList()
     queued = []
     monkeypatch.setattr(app_module, '_queue_china_sync', lambda attempt=1: queued.append(attempt))
@@ -210,11 +216,49 @@ class TestChinaSync:
         assert next(r for r in results if r['account'] == '999')['status'] == 'queued'
         assert queued == [1] and lists[('999', 'cn-north-1')].modifies == 0
 
-    def test_china_sync_copies_the_primary(self, with_china):
+    def test_china_sync_copies_the_primary_and_records_its_version(self, with_china):
         app_module, lists, queued = with_china
-        lists[app_module._primary_target()].entries = {'1.0.0.0/24': 'a'}
+        primary = lists[app_module._primary_target()]
+        primary.entries, primary.version = {'1.0.0.0/24': 'a'}, 7
         assert app_module.china_sync({}, None)['status'] == 'synced'
         assert lists[('999', 'cn-north-1')].as_entries() == [E('1.0.0.0/24', 'a')] and queued == []
+        assert pls.china_synced_at(primary.describe_managed_prefix_lists(['pl-x'])['PrefixLists'][0])[0] == 7
+
+    def test_primary_changing_mid_sync_syncs_again_without_recording(self, with_china, monkeypatch):
+        app_module, lists, queued = with_china
+        primary = lists[app_module._primary_target()]
+        real = app_module.sync_entries
+
+        def write_lands_meanwhile(*a, **k):
+            result = real(*a, **k)
+            primary.version += 1
+            return result
+        monkeypatch.setattr(app_module, 'sync_entries', write_lands_meanwhile)
+        assert app_module.china_sync({'attempt': 2}, None)['status'] == 'requeued'
+        assert queued == [3] and primary.tags == {}
+
+    @pytest.mark.parametrize('recorded, shown', [(1, 'synced'), (0, 'unknown'), (None, 'unknown')])
+    def test_unreachable_china_list_is_shown_from_a_matching_sync(self, with_china, monkeypatch, recorded, shown):
+        app_module, lists, _ = with_china
+        primary = lists[app_module._primary_target()]
+        primary.entries = {'198.51.100.0/24': 'a'}
+        if recorded is not None:
+            primary.tags[pls.CHINA_SYNCED_TAG] = f'{recorded} 2026-12-05T12:00:00Z'
+
+        class Unreachable:
+            def describe_managed_prefix_lists(self, **_):
+                raise app_module.BotoConnectionError(error='connect timeout')
+        lists[('999', 'cn-north-1')] = Unreachable()
+
+        class Req:
+            context = {'identity': {'sourceIp': '198.51.100.9'}, 'authorizer': {'claims': {}}}
+        monkeypatch.setattr(app_module.app, 'current_request', Req(), raising=False)
+        china = next(r for r in app_module.status()['regions'] if r['account'] == '999')
+        if shown == 'synced':
+            assert china == {'account': '999', 'region': 'cn-north-1', 'in_prefix_list': True,
+                             'synced_at': '2026-12-05T12:00:00Z'}
+        else:
+            assert 'error' in china and 'synced_at' not in china
 
     def test_unreachable_run_hands_over_to_a_new_attempt_until_the_cap(self, with_china, monkeypatch):
         app_module, lists, queued = with_china

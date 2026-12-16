@@ -497,7 +497,10 @@ async function fetchStatus() {
         if (r === undefined) return '<td class="status-cell" style="color:#ccc">—</td>';
         // A list that couldn't be read says nothing about the IP; a ✗ here would invite a pointless Add.
         if (r.error) return '<td class="status-cell st-unknown" title="' + escAttr('Could not read this list: ' + r.error) + '">?</td>';
-        return r.in_prefix_list ? '<td class="status-cell st-ok">✓</td>' : '<td class="status-cell st-no">✗</td>';
+        // Unreachable from this request, but the last China sync matched the primary's current version.
+        const note = r.synced_at ? ' title="' + escAttr('Could not read this list just now; shown from the last sync, which made it identical to the primary (' +
+          new Date(r.synced_at).toLocaleString() + ')') + '"' : '';
+        return r.in_prefix_list ? '<td class="status-cell st-ok"' + note + '>✓</td>' : '<td class="status-cell st-no"' + note + '>✗</td>';
       }).join('') + '</tr>'
     ).join('');
     _listCount = data.list_count || 0;

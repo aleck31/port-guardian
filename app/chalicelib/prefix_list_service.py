@@ -415,6 +415,32 @@ def _read_list(ec2_client, prefix_list_id):
     return pl, entries
 
 
+def read_list(ec2_client, prefix_list_id):
+    """(prefix list, including its tags and version; entries at exactly that version)."""
+    return _read_list(ec2_client, prefix_list_id)
+
+
+def list_version(ec2_client, prefix_list_id):
+    return ec2_client.describe_managed_prefix_lists(PrefixListIds=[prefix_list_id])['PrefixLists'][0]['Version']
+
+
+# On the primary list: "<primary version> <UTC time>" of the last sync that made every
+# China list equal to the primary at that version.
+CHINA_SYNCED_TAG = 'port-guardian:china-synced'
+
+
+def mark_china_synced(ec2_client, prefix_list_id, version):
+    ec2_client.create_tags(Resources=[prefix_list_id],
+                           Tags=[{'Key': CHINA_SYNCED_TAG, 'Value': f'{version} {_now_stamp()}'}])
+
+
+def china_synced_at(prefix_list):
+    """(version, UTC time) recorded by the last China sync on this primary list, or None."""
+    value = next((t['Value'] for t in prefix_list.get('Tags', []) if t['Key'] == CHINA_SYNCED_TAG), '')
+    version, _, when = value.partition(' ')
+    return (int(version), when) if version.isdigit() and when else None
+
+
 def _entry(cidr, description):
     # AddEntries rejects an empty Description; omit the key instead.
     return {'Cidr': cidr, 'Description': description} if description else {'Cidr': cidr}

@@ -13,7 +13,8 @@ from botocore.exceptions import ClientError, ConnectionError as BotoConnectionEr
 from chalice import Chalice, CognitoUserPoolAuthorizer, Cron, ForbiddenError, BadRequestError, Response
 
 from chalicelib.prefix_list_service import (
-    LIFETIME_DAYS, covers, diff_entries, get_all_entries, get_ec2_client, get_ip_info, get_prefix_list_id,
+    LIFETIME_DAYS, china_synced_at, covers, diff_entries, get_all_entries, get_ec2_client, get_ip_info,
+    get_prefix_list_id, list_version, mark_china_synced, read_list,
     add_cidr_to_prefix_list, add_ip_to_prefix_list, remove_cidr_from_prefix_list, remove_expired,
     set_pin, sync_entries, update_entry,
 )
@@ -290,11 +291,12 @@ def status():
     def _check(target):
         account_id, region = target
         try:
-            entries = get_all_entries(*_open_list(account_id, region))
+            pl, entries = read_list(*_open_list(account_id, region))
         except Exception as e:
             app.log.error(f'Error checking {account_id}/{region}: {e}')
             return {'account': account_id, 'region': region, 'in_prefix_list': False, 'error': str(e)}
-        return {'account': account_id, 'region': region, 'in_prefix_list': covers(entries, ip), 'entries': entries}
+        return {'account': account_id, 'region': region, 'in_prefix_list': covers(entries, ip),
+                'entries': entries, 'list': pl}
 
     with ThreadPoolExecutor(max_workers=len(targets)) as pool:
         try:
@@ -304,6 +306,8 @@ def status():
             regions = [{'account': a, 'region': r, 'in_prefix_list': False, 'error': 'timeout'} for a, r in targets]
 
     primary = _primary_target()
+    primary_row = next(r for r in regions if (r['account'], r['region']) == primary)
+    regions = [_china_from_last_sync(r, primary_row, ip) for r in regions]
     by_target = {(r['account'], r['region']): r for r in regions}
     readable = [r for r in regions if 'error' not in r]
     primary_entries = by_target[primary].get('entries')
@@ -330,7 +334,7 @@ def status():
 
     return {
         'current_ip': ip,
-        'regions': [{k: v for k, v in r.items() if k != 'entries'} for r in regions],
+        'regions': [{k: v for k, v in r.items() if k not in ('entries', 'list')} for r in regions],
         'entries': sorted(entries.values(), key=lambda e: e['cidr']),
         'list_count': len(readable),
         'primary': {'account': primary[0], 'region': primary[1], 'readable': primary_entries is not None},
@@ -341,6 +345,23 @@ def status():
         'capacity': {'used': None if primary_entries is None else len(primary_entries),
                      'max': int(os.environ.get('MAX_ENTRIES', '20'))},
     }
+
+
+def _china_from_last_sync(row, primary_row, ip):
+    """Fill in a China list this environment couldn't reach from the last China sync.
+
+    About 3 in 10 execution environments can't connect to China at all, for their whole
+    life. If the last china_sync recorded the primary's current version, every China list
+    equals the primary, so its state is known without reading it.
+    """
+    if 'error' not in row or not _is_china((row['account'], row['region'])) or 'list' not in primary_row:
+        return row
+    synced = china_synced_at(primary_row['list'])
+    if not synced or synced[0] != primary_row['list']['Version']:
+        return row
+    entries = primary_row['entries']
+    return {'account': row['account'], 'region': row['region'], 'in_prefix_list': covers(entries, ip),
+            'entries': entries, 'synced_at': synced[1]}
 
 
 # ---------------------------------------------------------------------------
@@ -510,20 +531,38 @@ def _queue_china_sync(attempt=1):
 
 
 def _sync_china(attempt):
-    """Make every China list match the primary's current contents."""
-    desired = get_all_entries(*_open_list(*_primary_target()))
+    """Make every China list match the primary, then record the synced version on the primary.
+
+    Returns False when the primary changed meanwhile: a slower run can then have written
+    older contents over a newer run's, so the caller must sync again.
+    """
+    primary_ec2, primary_pl = _open_list(*_primary_target())
+    pl, desired = read_list(primary_ec2, primary_pl)
     for account_id, region in [t for t in _get_targets() if _is_china(t)]:
         diff, _ = sync_entries(*_open_list(account_id, region), desired)
         app.log.info(f'china sync {account_id}/{region} (attempt {attempt}): ' + (
             'in sync' if not any(diff.values()) else ', '.join(f'{k} {len(v)}' for k, v in diff.items() if v)))
+    if list_version(primary_ec2, primary_pl) != pl['Version']:
+        return False
+    try:
+        mark_china_synced(primary_ec2, primary_pl, pl['Version'])
+    except ClientError as e:
+        app.log.error(f'Recording the China sync on the primary failed: {e}')
+    return True
 
 
 @app.lambda_function(name='china_sync')
 def china_sync(event, context):
     attempt = event.get('attempt', 1)
     try:
-        _sync_china(attempt)
-        return {'status': 'synced', 'attempt': attempt}
+        if _sync_china(attempt):
+            return {'status': 'synced', 'attempt': attempt}
+        if attempt >= CHINA_SYNC_ATTEMPTS:
+            app.log.error(f'china sync gave up after {attempt} attempts: primary kept changing')
+            return {'status': 'error: gave up', 'attempt': attempt}
+        app.log.info(f'china sync attempt {attempt}: primary changed during the sync, syncing again')
+        _queue_china_sync(attempt + 1)
+        return {'status': 'requeued', 'attempt': attempt}
     except (BotoConnectionError, ClientError) as e:
         if isinstance(e, ClientError) and e.response['Error']['Code'] not in CHINA_SYNC_CONFLICTS:
             raise
